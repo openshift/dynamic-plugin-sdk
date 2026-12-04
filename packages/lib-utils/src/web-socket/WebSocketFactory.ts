@@ -91,6 +91,9 @@ export class WebSocketFactory {
       }
 
       await this.connect();
+      if (this.state === WebSocketState.DESTROYED) {
+        return;
+      }
       delay = Math.round(Math.min(1.5 * delay, 60000));
       this.connectionAttempt = window.setTimeout(attempt, delay);
       consoleLogger.info(`attempting reconnect in ${delay / 1000} seconds...`);
@@ -119,6 +122,9 @@ export class WebSocketFactory {
 
     const url = await createURL(this.options);
     const subProtocols = await applyConfigSubProtocols(this.options);
+    if (this.getState() === WebSocketState.DESTROYED) {
+      return;
+    }
     try {
       this.ws = new WebSocket(url, subProtocols);
     } catch (e) {
