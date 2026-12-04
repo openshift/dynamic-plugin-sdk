@@ -62,7 +62,7 @@ export const partialObjectMetadataHeader = {
 // TODO create a helper class that can help manage these objects
 const WS: { [id: string]: WebSocketFactory } = {};
 const POLLs: { [id: string]: number } = {};
-const REF_COUNTS: { [id: string]: number } = {};
+const WATCHES = new Map<string, { subscribers: number }>();
 
 const PAGINATION_LIMIT = 250;
 const WS_TIMEOUT = 60 * 1000;
@@ -70,10 +70,15 @@ const WS_TIMEOUT = 60 * 1000;
 export const stopK8sWatch =
   (id: string) =>
   (dispatch: Dispatch): void => {
-    REF_COUNTS[id] -= 1;
-    if (REF_COUNTS[id] > 0) {
+    const watch = WATCHES.get(id);
+    if (!watch) {
       return;
     }
+    watch.subscribers -= 1;
+    if (watch.subscribers > 0) {
+      return;
+    }
+    WATCHES.delete(id);
 
     const ws = WS[id];
     if (ws) {
@@ -83,7 +88,6 @@ export const stopK8sWatch =
     const poller = POLLs[id];
     window.clearInterval(poller);
     delete POLLs[id];
-    delete REF_COUNTS[id];
     dispatch(stopWatchK8s(id));
   };
 
@@ -100,20 +104,22 @@ export const watchK8sList =
   ): ThunkDispatchFunction =>
   (dispatch) => {
     // Only one watch per unique list ID
-    if (id in REF_COUNTS) {
-      REF_COUNTS[id] += 1;
+    const existingWatch = WATCHES.get(id);
+    if (existingWatch) {
+      existingWatch.subscribers += 1;
       return;
     }
 
+    const watch = { subscribers: 1 };
+    WATCHES.set(id, watch);
+    // The watch ID can be reused while a request from this lifetime is still pending.
+    const isCurrentWatch = () => WATCHES.get(id) === watch;
     const queryWithCluster = query;
 
     dispatch(startWatchK8sList(id, queryWithCluster));
-    REF_COUNTS[id] = 1;
 
     const incrementallyLoad = async (continueToken = ''): Promise<string | undefined> => {
-      // the list may not still be around...
-      if (!REF_COUNTS[id]) {
-        // let .then handle the cleanup
+      if (!isCurrentWatch()) {
         return undefined;
       }
 
@@ -154,12 +160,15 @@ export const watchK8sList =
         },
       });
 
-      if (!REF_COUNTS[id]) {
+      if (!isCurrentWatch()) {
         return undefined;
       }
 
       if (!continueToken) {
-        [loaded, extraAction].forEach((f) => f && dispatch(f(id, response.items)));
+        dispatch(loaded(id, response.items));
+        if (extraAction && isCurrentWatch()) {
+          dispatch(extraAction(id, response.items));
+        }
       } else {
         dispatch(bulkAddToList(id, response.items));
       }
@@ -177,15 +186,15 @@ export const watchK8sList =
      *   2. the WS can not establish a connection within $TIMEOUT
      */
     const pollAndWatch = async () => {
+      if (!isCurrentWatch()) {
+        return;
+      }
       delete POLLs[id];
 
+      let ws: WebSocketFactory;
       try {
         const resourceVersion = await incrementallyLoad();
-        // ensure this watch should still exist because pollAndWatch is recursiveish
-        if (!REF_COUNTS[id]) {
-          consoleLogger.info(`stopped watching ${id} before finishing incremental loading.`);
-          // call cleanup function out of abundance of caution...
-          dispatch(stopK8sWatch(id));
+        if (!isCurrentWatch()) {
           return;
         }
 
@@ -205,42 +214,41 @@ export const watchK8sList =
           return;
         }
 
-        WS[id] = k8sWatch(
+        ws = k8sWatch(
           k8skind,
           { ...queryWithCluster, resourceVersion },
           { ...options, timeout: WS_TIMEOUT },
         );
       } catch (e) {
-        if (!REF_COUNTS[id]) {
-          consoleLogger.error(
-            `stopped watching ${id} before finishing incremental loading with error ${e}!`,
-          );
-          // call cleanup function out of abundance of caution...
-          dispatch(stopK8sWatch(id));
+        if (!isCurrentWatch()) {
           return;
         }
 
         dispatch(errored(id, e));
 
-        if (!POLLs[id]) {
+        if (isCurrentWatch() && !POLLs[id]) {
           POLLs[id] = window.setTimeout(pollAndWatch, 15 * 1000);
         }
         return;
       }
 
-      WS[id]
-        .onClose((event: { code: number }) => {
-          // Close Frame Status Codes: https://tools.ietf.org/html/rfc6455#section-7.4.1
-          if (event.code !== 1006) {
-            return;
-          }
-          consoleLogger.info('WS closed abnormally - starting polling loop over!');
-          const ws = WS[id];
-          const timedOut = true;
-          ws?.destroy(timedOut);
-        })
+      // The factory can synchronously call the host's WebSocket settings callback.
+      if (!isCurrentWatch()) {
+        ws.destroy();
+        return;
+      }
+      WS[id] = ws;
+      ws.onClose((event: { code: number }) => {
+        // Close Frame Status Codes: https://tools.ietf.org/html/rfc6455#section-7.4.1
+        if (!isCurrentWatch() || event.code !== 1006) {
+          return;
+        }
+        consoleLogger.info('WS closed abnormally - starting polling loop over!');
+        const timedOut = true;
+        ws.destroy(timedOut);
+      })
         .onDestroy((timedOut) => {
-          if (!timedOut) {
+          if (!isCurrentWatch() || !timedOut) {
             return;
           }
           // If the WS is unsucessful for timeout duration, assume it is less work
@@ -257,11 +265,14 @@ export const watchK8sList =
         })
         .onBulkMessage((events: MessageDataType[]) =>
           [updateListFromWS, extraAction].forEach((f) => {
+            if (!f || !isCurrentWatch()) {
+              return;
+            }
             const safeEvents = filter(
               events,
               (e: MessageDataType): e is K8sModelCommon & K8sEvent => typeof e !== 'string',
             );
-            return f && dispatch(f(id, safeEvents));
+            dispatch(f(id, safeEvents));
           }),
         );
     };
@@ -281,12 +292,18 @@ export const watchK8sObject =
     > = {},
   ): ThunkDispatchFunction =>
   (dispatch) => {
-    if (id in REF_COUNTS) {
-      REF_COUNTS[id] += 1;
+    const existingWatch = WATCHES.get(id);
+    if (existingWatch) {
+      existingWatch.subscribers += 1;
       return;
     }
+    const watch = { subscribers: 1 };
+    WATCHES.set(id, watch);
+    const isCurrentWatch = () => WATCHES.get(id) === watch;
     dispatch(startWatchK8sObject(id));
-    REF_COUNTS[id] = 1;
+    if (!isCurrentWatch()) {
+      return;
+    }
 
     const queryWithCluster = query;
 
@@ -305,6 +322,9 @@ export const watchK8sObject =
       : {};
 
     const poller = () => {
+      if (!isCurrentWatch()) {
+        return;
+      }
       k8sGetResource({
         model: k8sType,
         queryOptions: {
@@ -319,8 +339,8 @@ export const watchK8sObject =
         },
       })
         .then(
-          (o: K8sResourceCommon) => dispatch(modifyObject(id, o)),
-          (e: unknown) => dispatch(errored(id, e)),
+          (o: K8sResourceCommon) => (isCurrentWatch() ? dispatch(modifyObject(id, o)) : undefined),
+          (e: unknown) => (isCurrentWatch() ? dispatch(errored(id, e)) : undefined),
         )
         .catch((err: Error) => {
           consoleLogger.error(err);
@@ -329,19 +349,29 @@ export const watchK8sObject =
     POLLs[id] = window.setInterval(poller, 30 * 1000);
     poller();
 
+    // The host's fetch callback can synchronously stop or replace this watch.
+    if (!isCurrentWatch()) {
+      return;
+    }
+
     if (!get(k8sType, 'verbs', ['watch']).includes('watch')) {
       consoleLogger.warn('Resource does not support watching', k8sType);
       return;
     }
 
-    WS[id] = k8sWatch(k8sType, queryWithCluster, options).onBulkMessage(
-      (events: MessageDataType[]) =>
-        events.forEach((e: MessageDataType) => {
-          if (typeof e === 'string') {
-            return;
-          }
-          dispatch(modifyObject(id, e.object as K8sResourceCommon));
-        }),
+    const ws = k8sWatch(k8sType, queryWithCluster, options);
+    if (!isCurrentWatch()) {
+      ws.destroy();
+      return;
+    }
+    WS[id] = ws;
+    ws.onBulkMessage((events: MessageDataType[]) =>
+      events.forEach((e: MessageDataType) => {
+        if (!isCurrentWatch() || typeof e === 'string') {
+          return;
+        }
+        dispatch(modifyObject(id, e.object as K8sResourceCommon));
+      }),
     );
   };
 
